@@ -29,6 +29,7 @@ class IRCBot:
         self.writer = None
         self.tls = tls
         self.nickserv_password = nickserv_password
+        self.registered = False
 
     async def connect(self):
         if self.tls:
@@ -78,8 +79,16 @@ class IRCBot:
         await self.writer.drain()
 
     async def send_message(self, message, relay=True):
-        self.writer.write(f"PRIVMSG {self.channel} :{message}\r\n".encode())
-        await self.writer.drain()
+        # A relay target may be mid-reconnect; never let that break the caller.
+        if self.writer is None:
+            logging.warning(f"{self.server}: not connected; dropped relayed message")
+            return
+        try:
+            self.writer.write(f"PRIVMSG {self.channel} :{message}\r\n".encode())
+            await self.writer.drain()
+        except (OSError, asyncio.IncompleteReadError) as e:
+            logging.warning(f"{self.server}: failed to send message ({e!r})")
+            return
         logging.info(f"Sent message: {message}")
 
     def parse_message(self, message):
@@ -169,6 +178,7 @@ class IRCBot:
             # Register + join once fully connected. With SASL this arrives only
             # after authentication, so we are identified before joining.
             elif command == "001":
+                self.registered = True
                 await self.register_as_bot()
                 await self.join_channel()
             elif command == "PING":
@@ -196,6 +206,40 @@ class IRCBot:
                 self.channel = args[1]
                 await self.join_channel()
 
+    async def close(self):
+        writer = self.writer
+        self.reader = None
+        self.writer = None
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except (OSError, asyncio.IncompleteReadError):
+                pass
+
+    async def run(self):
+        # Supervise a single network: connect, listen, and reconnect on any
+        # disconnect (abrupt RST or clean EOF) with exponential backoff, so one
+        # network's outage can never take down the others.
+        backoff = 1
+        max_backoff = 300
+        while True:
+            self.registered = False
+            try:
+                await self.connect()
+                await self.listen()
+                logging.warning(f"{self.server}: connection closed by server")
+            except (OSError, asyncio.IncompleteReadError) as e:
+                logging.warning(f"{self.server}: connection lost ({e!r})")
+            except Exception:
+                logging.exception(f"{self.server}: unexpected error")
+            finally:
+                await self.close()
+            logging.info(f"{self.server}: reconnecting in {backoff}s")
+            await asyncio.sleep(backoff)
+            # Reset backoff after a healthy (registered) session; otherwise grow.
+            backoff = 1 if self.registered else min(backoff * 2, max_backoff)
+
 
 async def main():
     # Load the configuration file
@@ -211,9 +255,9 @@ async def main():
             bot for bot in bots if bot.network_identifier != bots[i].network_identifier
         ]
 
-    # Connect and listen
-    await asyncio.gather(*(bot.connect() for bot in bots))
-    await asyncio.gather(*(bot.listen() for bot in bots))
+    # Each bot supervises its own connection (connect -> listen -> reconnect),
+    # isolated so one network dropping can never take down the others.
+    await asyncio.gather(*(bot.run() for bot in bots), return_exceptions=True)
 
 
 if __name__ == "__main__":
