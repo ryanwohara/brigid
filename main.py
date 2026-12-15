@@ -30,8 +30,15 @@ class IRCBot:
         self.tls = tls
         self.nickserv_password = nickserv_password
         self.registered = False
+        # The nick we hold right now; differs from nickname while that's in use.
+        self.current_nick = nickname
+        self.next_nick_retry = 0
+        self.ping_interval = 120  # seconds of silence before we PING the server
+        self.ping_timeout = 30  # seconds to wait for any reply to that PING
+        self.nick_retry_interval = 60
 
     async def connect(self):
+        self.current_nick = self.nickname
         if self.tls:
             self.reader, self.writer = await asyncio.open_connection(
                 self.server, self.port, ssl=ssl.create_default_context()
@@ -55,7 +62,7 @@ class IRCBot:
         logging.info(f"Joined channel {self.channel}")
 
     async def register_as_bot(self):
-        self.writer.write(f"MODE {self.nickname} +B\r\n".encode())
+        self.writer.write(f"MODE {self.current_nick} +B\r\n".encode())
         await self.writer.drain()
         logging.info("Registered as a bot user")
 
@@ -110,6 +117,32 @@ class IRCBot:
             args.append(" ".join(parts[trailing_arg_start:])[1:])
         return source, command, args
 
+    async def read_line(self):
+        # A dead link (no FIN/RST) never errors on its own, so probe it once it
+        # goes quiet. Any traffic at all counts as proof of life.
+        try:
+            return await asyncio.wait_for(self.reader.readline(), self.ping_interval)
+        except asyncio.TimeoutError:
+            self.writer.write("PING :keepalive\r\n".encode())
+        try:
+            return await asyncio.wait_for(self.reader.readline(), self.ping_timeout)
+        except asyncio.TimeoutError:
+            # The peer is gone: abort, as a clean close would wait on it.
+            self.writer.transport.abort()
+            raise ConnectionError("ping timeout") from None
+
+    async def reclaim_nick(self):
+        # Retry the configured nick, e.g. once our ghost has pinged out.
+        now = asyncio.get_running_loop().time()
+        if (
+            self.registered
+            and self.current_nick != self.nickname
+            and now >= self.next_nick_retry
+        ):
+            self.next_nick_retry = now + self.nick_retry_interval
+            self.writer.write(f"NICK {self.nickname}\r\n".encode())
+            await self.writer.drain()
+
     async def listen(self):
         valid_colors = [
             "02",
@@ -133,13 +166,9 @@ class IRCBot:
         color_nick = lambda nick: f"\u0003{which_color(nick)}{nick}\u0003"
 
         while True:
-            b = await self.reader.readline()
-            try:
-                line = b.decode('utf-8').strip()
-                logging.info(f"Received message: {line}")
-            except:
-                logging.warn(f"Error decoding message")
-                pass
+            b = await self.read_line()
+            line = b.decode("utf-8", errors="replace").strip()
+            logging.info(f"Received message: {line}")
             if not len(line):
                 break
 
@@ -179,8 +208,22 @@ class IRCBot:
             # after authentication, so we are identified before joining.
             elif command == "001":
                 self.registered = True
+                self.current_nick = args[0]
+                self.next_nick_retry = (
+                    asyncio.get_running_loop().time() + self.nick_retry_interval
+                )
                 await self.register_as_bot()
                 await self.join_channel()
+            elif command == "433" and not self.registered:  # ERR_NICKNAMEINUSE
+                self.current_nick += "_"
+                logging.warning(
+                    f"{self.server}: nick in use; trying {self.current_nick}"
+                )
+                self.writer.write(f"NICK {self.current_nick}\r\n".encode())
+                await self.writer.drain()
+            elif command == "NICK" and source.split("!")[0] == self.current_nick:
+                self.current_nick = args[0]
+                logging.info(f"{self.server}: nick is now {self.current_nick}")
             elif command == "PING":
                 response = "PONG :" + args[0] + "\r\n"
                 self.writer.write(response.encode())
@@ -202,9 +245,11 @@ class IRCBot:
                     )
                 for bot in self.relay_bots:
                     await bot.send_message(relay_message)
-            elif command == "INVITE" and args[0] == self.nickname:
+            elif command == "INVITE" and args[0] == self.current_nick:
                 self.channel = args[1]
                 await self.join_channel()
+
+            await self.reclaim_nick()
 
     async def close(self):
         writer = self.writer
@@ -219,8 +264,8 @@ class IRCBot:
 
     async def run(self):
         # Supervise a single network: connect, listen, and reconnect on any
-        # disconnect (abrupt RST or clean EOF) with exponential backoff, so one
-        # network's outage can never take down the others.
+        # disconnect (abrupt RST, clean EOF or ping timeout) with exponential
+        # backoff, so one network's outage can never take down the others.
         backoff = 1
         max_backoff = 300
         while True:
@@ -235,10 +280,12 @@ class IRCBot:
                 logging.exception(f"{self.server}: unexpected error")
             finally:
                 await self.close()
+            # A healthy (registered) session clears delay left by earlier outages.
+            if self.registered:
+                backoff = 1
             logging.info(f"{self.server}: reconnecting in {backoff}s")
             await asyncio.sleep(backoff)
-            # Reset backoff after a healthy (registered) session; otherwise grow.
-            backoff = 1 if self.registered else min(backoff * 2, max_backoff)
+            backoff = min(backoff * 2, max_backoff)
 
 
 async def main():
