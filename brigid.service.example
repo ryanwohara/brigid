@@ -1,0 +1,40 @@
+# Example systemd unit for brigid. Adjust User and the /opt/brigid paths, then:
+#
+#   sudo useradd --system --shell /usr/sbin/nologin brigid
+#   sudo python3 -m venv /opt/brigid/.venv
+#   sudo /opt/brigid/.venv/bin/pip install pyyaml
+#   sudo chown root:brigid /opt/brigid/.env && sudo chmod 640 /opt/brigid/.env
+#   sudo cp brigid.service.example /etc/systemd/system/brigid.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now brigid
+#
+# Logs: journalctl -u brigid -f
+
+[Unit]
+Description=brigid IRC relay bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=brigid
+# brigid reads its config from .env in the working directory. That file is YAML,
+# so don't load it with EnvironmentFile=.
+WorkingDirectory=/opt/brigid
+ExecStart=/opt/brigid/.venv/bin/python main.py
+
+# brigid reconnects to IRC by itself; this only covers the process dying.
+Restart=always
+RestartSec=5
+
+# Needs nothing but outbound network access and read access to its own files.
+# If you run it from a home directory, remove ProtectHome.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
